@@ -1,0 +1,424 @@
+name: CD - Staging
+
+on:
+  push:
+    branches: ["release/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: cd-staging
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build:
+    name: Build e push (tag do commit)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.ref }}
+      repo: ${{ steps.repo.outputs.name }}
+      digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Normalize image name
+        id: repo
+        run: |
+          NAME=$(echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract build tag
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.name }}
+          tags: type=sha,format=short
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Compute image reference
+        id: image
+        run: |
+          REF="${{ steps.repo.outputs.name }}@${{ steps.build.outputs.digest }}"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "📦 Imagem: ${REF}"
+
+  smoke-test:
+    name: Smoke test
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull image by digest
+        run: docker pull "${{ needs.build.outputs.image }}"
+
+      - name: Smoke test
+        uses: ./.github/actions/smoke-test
+        with:
+          image-tag: ${{ needs.build.outputs.image }}
+          port: '8080'
+          timeout: '180'
+          with-postgres: 'true'
+          env: |
+            DB_URL=jdbc:postgresql://smoke-db:5432/oficina
+            DB_USERNAME=user
+            DB_PASSWORD=password
+            AUTH_ISSUER_URI=http://auth.invalid
+
+  promote:
+    name: Promover tags estaveis
+    needs: [build, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.build.outputs.repo }}
+          tags: |
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Apply stable tags to the tested digest
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          SOURCE: ${{ needs.build.outputs.image }}
+        run: |
+          echo "🏷️  Promovendo $SOURCE para:"
+          ARGS=()
+          while IFS= read -r TAG; do
+            [ -n "$TAG" ] || continue
+            echo "    $TAG"
+            ARGS+=(--tag "$TAG")
+          done <<< "$TAGS"
+
+          if [ ${#ARGS[@]} -eq 0 ]; then
+            echo "::error::metadata-action nao gerou nenhuma tag"
+            exit 1
+          fi
+
+          docker buildx imagetools create "${ARGS[@]}" "$SOURCE"
+
+  deploy-staging:
+    name: Deploy to Staging
+    needs: [build, promote]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: staging
+      url: ${{ steps.expose.outputs.url }}
+    env:
+      KUBE_NAMESPACE: ${{ vars.KUBE_NAMESPACE || 'tech-challenge-staging' }}
+      DB_USER: ${{ vars.DB_USER || 'oficina_app' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check environment configuration
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GKE_CLUSTER: ${{ secrets.GKE_CLUSTER }}
+          GKE_ZONE: ${{ secrets.GKE_ZONE }}
+        run: |
+          MISSING=()
+          [ -n "$GCP_SA_KEY" ]              || MISSING+=("secret GCP_SA_KEY")
+          [ -n "$GCP_PROJECT_ID" ]          || MISSING+=("secret GCP_PROJECT_ID")
+          [ -n "$GKE_CLUSTER" ]             || MISSING+=("secret GKE_CLUSTER")
+          [ -n "$GKE_ZONE" ]                || MISSING+=("secret GKE_ZONE")
+
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "::error::Configuracao ausente no Environment 'staging': ${MISSING[*]}"
+            echo "Configure em: Settings > Environments > staging"
+            exit 1
+          fi
+
+          echo "✅ Environment 'staging' configurado"
+          echo "   Cluster:   $GKE_CLUSTER ($GKE_ZONE)"
+          echo "   Projeto:   $GCP_PROJECT_ID"
+          echo "   Namespace: ${{ env.KUBE_NAMESPACE }}"
+
+      - name: Setup Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Resolve Cloud SQL
+        id: db
+        run: |
+          set -euo pipefail
+          INSTANCE="${{ secrets.GKE_CLUSTER }}-pg"
+          read -r POLICY DB_HOST < <(gcloud sql instances describe "$INSTANCE" \
+            --project="${{ secrets.GCP_PROJECT_ID }}" \
+            --format="value(settings.activationPolicy,ipAddresses[0].ipAddress)")
+          if [ "$POLICY" != "ALWAYS" ]; then
+            echo "::error::Cloud SQL desligado. Ligue pelo repo database: Actions > Cloud SQL - Liga/Desliga"
+            exit 1
+          fi
+          echo "host=$DB_HOST" >> "$GITHUB_OUTPUT"
+
+      - name: Configure kubectl
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ secrets.GKE_CLUSTER }}
+          location: ${{ secrets.GKE_ZONE }}
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Ensure namespace
+        run: |
+          kubectl get namespace ${{ env.KUBE_NAMESPACE }} >/dev/null 2>&1 \
+            || kubectl create namespace ${{ env.KUBE_NAMESPACE }}
+
+      - name: Create cluster secrets from Secret Manager
+        run: |
+          set -euo pipefail
+
+          DB_PASSWORD=$(gcloud secrets versions access latest \
+            --secret="${{ secrets.GKE_CLUSTER }}-db-password" \
+            --project="${{ secrets.GCP_PROJECT_ID }}")
+
+          # Valores lidos em runtime nao sao mascarados automaticamente pelo
+          # GitHub; sem isto, um comando verboso poderia imprimi-los no log.
+          echo "::add-mask::$DB_PASSWORD"
+
+          if [ -z "$DB_PASSWORD" ]; then
+            echo "::error::Secret Manager devolveu senha vazia para ${{ secrets.GKE_CLUSTER }}-db-password"
+            exit 1
+          fi
+
+          kubectl create secret generic db-credentials \
+            --from-literal=POSTGRES_USER="${{ env.DB_USER }}" \
+            --from-literal=POSTGRES_PASSWORD="$DB_PASSWORD" \
+            -n ${{ env.KUBE_NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          echo "✅ Secrets db-credentials aplicado"
+
+      - name: Create New Relic license secret
+        env:
+          NEW_RELIC_LICENSE_KEY: ${{ secrets.NEW_RELIC_LICENSE_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${NEW_RELIC_LICENSE_KEY:-}" ]; then
+            echo "::warning::NEW_RELIC_LICENSE_KEY nao configurado — APM do New Relic ficara desabilitado."
+            echo "Configure em: Settings > Environments > staging (ou Secrets do repositorio)."
+            exit 0
+          fi
+
+          echo "::add-mask::$NEW_RELIC_LICENSE_KEY"
+
+          kubectl create secret generic newrelic-license \
+            --from-literal=NEW_RELIC_LICENSE_KEY="$NEW_RELIC_LICENSE_KEY" \
+            -n ${{ env.KUBE_NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          echo "✅ Secret newrelic-license aplicado"
+
+      - name: Create GHCR pull secret
+        run: |
+          if [ -z "${{ secrets.GHCR_PAT }}" ]; then
+            echo "::warning::GHCR_PAT nao configurado - usando GITHUB_TOKEN, que expira ao fim deste job. Pods que reiniciarem depois vao falhar com ImagePullBackOff."
+          fi
+          kubectl create secret docker-registry ghcr-creds \
+            --docker-server=ghcr.io \
+            --docker-username=${{ github.actor }} \
+            --docker-password='${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}' \
+            -n ${{ env.KUBE_NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Validate manifests (server dry-run)
+        run: |
+          kubectl apply --dry-run=server \
+            -f k8s/app/configmap.yaml \
+            -f k8s/app/hpa.yaml \
+            -n ${{ env.KUBE_NAMESPACE }}
+
+      - name: Deploy to Kubernetes
+        env:
+          AUTH_ISSUER_URI: ${{ vars.AUTH_ISSUER_URI }}
+          APP_LB_IP: ${{ vars.APP_LB_IP }}
+          DB_HOST: ${{ steps.db.outputs.host }}
+          DB_SSLMODE: require
+        run: |
+          # Um valor so com espacos passaria pelo -z e chegaria ao app-config: o
+          # Spring montaria o JWKS como " /.well-known/jwks.json" e o pod ficaria
+          # em CrashLoopBackOff. Normaliza antes de validar.
+          AUTH_ISSUER_URI="$(printf '%s' "$AUTH_ISSUER_URI" | tr -d '[:space:]')"
+          if [ -z "$AUTH_ISSUER_URI" ]; then
+            echo "::error::Variable AUTH_ISSUER_URI ausente (ou so com espacos) no Environment 'staging' - sem ela o app-config fica com o placeholder e a aplicacao nao sobe."
+            exit 1
+          fi
+          case "$AUTH_ISSUER_URI" in
+            http://*|https://*) ;;
+            *)
+              echo "::error::Variable AUTH_ISSUER_URI do Environment 'staging' precisa ser uma URL absoluta com http:// ou https:// (valor: '$AUTH_ISSUER_URI')."
+              exit 1
+              ;;
+          esac
+          chmod +x ./k8s/deploy.sh
+          echo "🚀 Deploying image: ${{ needs.build.outputs.image }}"
+          ./k8s/deploy.sh "${{ needs.build.outputs.image }}" staging ${{ env.KUBE_NAMESPACE }}
+
+      - name: Verify deployment and expose URL
+        id: expose
+        run: |
+          NS=${{ env.KUBE_NAMESPACE }}
+
+          echo "⏳ Aguardando IP externo do Service app..."
+          for i in $(seq 1 30); do
+            APP_IP=$(kubectl get svc app -n $NS -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
+            [ -n "$APP_IP" ] && break
+            sleep 10
+          done
+
+          if [ -z "$APP_IP" ]; then
+            echo "::error::O Service app nao recebeu IP externo."
+            kubectl get svc -n $NS
+            exit 1
+          fi
+
+          echo "🔍 Testando http://${APP_IP}/actuator/health"
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 10 "http://${APP_IP}/actuator/health"; then
+              echo ""
+              echo "url=http://${APP_IP}" >> "$GITHUB_OUTPUT"
+
+              {
+                echo "## Staging no ar"
+                echo ""
+                echo "| | |"
+                echo "|---|---|"
+                echo "| Aplicacao | http://${APP_IP} |"
+                echo "| Swagger UI | http://${APP_IP}/swagger-ui/index.html |"
+                echo "| Namespace | \`${NS}\` |"
+                echo "| Imagem | \`${{ needs.build.outputs.image }}\` |"
+              } >> "$GITHUB_STEP_SUMMARY"
+
+              exit 0
+            fi
+            sleep 10
+          done
+
+          echo "❌ A aplicacao nao respondeu pelo LoadBalancer"
+          exit 1
+
+      - name: Smoke test pelo API Gateway
+        # A variable so existe depois do primeiro apply do tech-challenge-infra-k8s
+        # (terraform output api_gateway_url). Sem ela o deploy segue igual.
+        if: vars.API_GATEWAY_URL != ''
+        env:
+          GW: ${{ vars.API_GATEWAY_URL }}
+        run: |
+          GW="${GW%/}"
+
+          echo "🔍 $GW/actuator/health"
+          if ! curl -fsS --max-time 20 --retry 6 --retry-delay 10 --retry-all-errors "$GW/actuator/health"; then
+            echo "::error::O gateway nao alcancou a aplicacao. Confira se o IP do Service bate com o backend da api-config: terraform output api_gateway_backend_host."
+            exit 1
+          fi
+          echo ""
+
+          # Sem token, o gateway precisa recusar antes de encostar no cluster.
+          # 200 aqui significaria uma api-config publicada sem securityDefinitions.
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$GW/api/v2/clientes")"
+          if [ "$CODE" != "401" ]; then
+            echo "::error::GET /api/v2/clientes sem token devolveu $CODE, esperado 401 do gateway."
+            exit 1
+          fi
+          echo "✅ Rota protegida devolve 401 sem token"
+
+          {
+            echo "| API Gateway | $GW |"
+            echo "| Swagger UI (gateway) | $GW/swagger-ui/index.html |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Debug - diagnostico completo
+        if: failure()
+        run: |
+          NS=${{ env.KUBE_NAMESPACE }}
+
+          echo "=================== IMAGEM NO DEPLOYMENT ==================="
+          kubectl get deploy app -n $NS \
+            -o jsonpath='{.spec.template.spec.containers[*].image}{"\n"}' || true
+          echo "Referencia esperada: ${{ needs.build.outputs.image }}"
+
+          echo ""
+          echo "=================== PODS ==================="
+          kubectl get pods -n $NS -o wide || true
+
+          echo ""
+          echo "=================== SERVICES ==================="
+          kubectl get svc -n $NS || true
+
+          echo ""
+          echo "=================== EVENTOS DO POD APP ==================="
+          kubectl describe pod -l app=app -n $NS | sed -n '/Events:/,$p' || true
+
+          echo ""
+          echo "=================== LOGS APP (init) ==================="
+          kubectl logs -l app=app -n $NS -c wait-for-db --tail=30 || true
+
+          echo ""
+          echo "=================== LOGS APP (container) ==================="
+          kubectl logs -l app=app -n $NS -c app --tail=80 || true
+          kubectl logs -l app=app -n $NS -c app --previous --tail=80 || true
+
+          echo ""
+          echo "=================== EVENTOS DO NAMESPACE ==================="
+          kubectl get events -n $NS --sort-by=.lastTimestamp | tail -30 || true

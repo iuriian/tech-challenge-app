@@ -24,14 +24,16 @@ do veículo. O acesso ao sistema é controlado por **perfis** (ADMIN, ATENDENTE,
 
 ## Perfis de acesso (Roles)
 
-Definidos no Keycloak e aplicados via `@RolesAllowed` (ver `KeycloakJwtRoleConverter`, `SecurityConfig`).
+Chegam no claim `roles` do JWT emitido pelo provedor externo e são exigidos operação por
+operação em `@RolesAllowed`, declarado nos contratos (`*Api`). O `SecurityConfig` decide
+apenas o que é público e o que exige token; o papel em si é verificado pelo method security.
 
 | Termo         | Significado                                                                | Onde aparece                                    |
 |---------------|----------------------------------------------------------------------------|-------------------------------------------------|
-| **ADMIN**     | Administrador do sistema; acesso total.                                    | `@RolesAllowed("ADMIN")`, Keycloak              |
-| **ATENDENTE** | Recepciona o cliente, cadastra clientes/veículos e abre/gerencia serviços. | `@RolesAllowed("ATENDENTE")` nos controllers    |
-| **MECANICO**  | Profissional que executa o diagnóstico e os reparos.                       | Perfil no Keycloak (ainda sem entidade própria) |
-| **CLIENTE**   | Dono do veículo / solicitante do serviço.                                  | Perfil no Keycloak; entidade `Cliente`          |
+| **ADMIN**     | Administrador do sistema; acesso total.                                    | `@RolesAllowed("ADMIN")`                        |
+| **ATENDENTE** | Recepciona o cliente, cadastra clientes/veículos e abre/gerencia serviços. | `@RolesAllowed("ATENDENTE")` nos contratos      |
+| **MECANICO**  | Profissional que executa o diagnóstico e os reparos.                       | Claim `roles` (ainda sem entidade própria)      |
+| **CLIENTE**   | Dono do veículo / solicitante do serviço.                                  | Claim `roles`; entidade `Cliente`               |
 
 ---
 
@@ -93,7 +95,7 @@ Definidos no Keycloak e aplicados via `@RolesAllowed` (ver `KeycloakJwtRoleConve
 
 ## Veículo
 
-`domain/entity/Veiculo.kt`, `VeiculoService`, `VeiculoController`, `VeiculoDTO`.
+`domain/entity/Veiculo.kt`, `VeiculoService`, `VeiculoController`, `VeiculoRequest`, `VeiculoResponse`.
 
 | Termo         | Definição                                                             | Atributo                        |
 |---------------|-----------------------------------------------------------------------|---------------------------------|
@@ -106,7 +108,7 @@ Definidos no Keycloak e aplicados via `@RolesAllowed` (ver `KeycloakJwtRoleConve
 
 ## Peça
 
-`domain/entity/Peca.kt`, `PecaService`, `PecaController`, `PecaDto` / `PecaAtualizacaoDto`.
+`domain/entity/Peca.kt`, `PecaService`, `PecaController`, `PecaRequest` / `PecaResponse`.
 
 | Termo                          | Definição                                                     | Atributo / Método                  |
 |--------------------------------|---------------------------------------------------------------|------------------------------------|
